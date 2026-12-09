@@ -31,8 +31,8 @@ struct TranscriberTests {
 
     @Test func httpFailure() async throws {
         let session = StubURLProtocol.session { _ in (429, Data()) }
-        await #expect(throws: ServiceError("Transcription failed (HTTP 429)")) {
-            try await Transcriber(session: session).transcribe(fileURL: try audioFile(), apiKey: "sk")
+        await #expect(throws: ServiceError("Transcription failed (HTTP 429)", retryable: true)) {
+            try await Transcriber(session: session, retry: .none).transcribe(fileURL: try audioFile(), apiKey: "sk")
         }
     }
 

@@ -9,8 +9,12 @@ public struct Transcriber: Sendable {
     static let url = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
 
     let session: URLSession
+    let retry: RetryPolicy
 
-    public init(session: URLSession = .shared) { self.session = session }
+    public init(session: URLSession = .shared, retry: RetryPolicy = .standard) {
+        self.session = session
+        self.retry = retry
+    }
 
     public func transcribe(fileURL: URL, apiKey: String) async throws -> String {
         let boundary = "Boundary-\(UUID().uuidString)"
@@ -35,12 +39,21 @@ public struct Transcriber: Sendable {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
+        // A rate limit or network blip is retried instead of failing the recording;
+        // a bad key, an empty balance or an empty transcript fails at once.
+        return try await retry.run { try await send(req) }
+    }
+
+    private func send(_ req: URLRequest) async throws -> String {
         let (data, response): (Data, URLResponse)
         do { (data, response) = try await session.data(for: req) }
-        catch { throw ServiceError("Network error: \(error.localizedDescription)") }
+        catch { throw ServiceError.network(error) }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else { throw ServiceError("Transcription failed (HTTP \(status))") }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (200..<300).contains(status) else {
+            throw ServiceError("Transcription failed (HTTP \(status))",
+                               retryable: ServiceError.isRetryable(status: status, body: json))
+        }
         let text = (json?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw ServiceError("Transcription returned empty text") }
         return text
