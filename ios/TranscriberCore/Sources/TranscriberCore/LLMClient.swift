@@ -120,14 +120,15 @@ public struct LLMClient: Sendable {
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response): (Data, URLResponse)
         do { (data, response) = try await session.data(for: req) }
-        catch { throw ServiceError("Network error: \(error.localizedDescription)") }
+        catch { throw ServiceError.network(error) }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (200..<300).contains(status) else {
+            let retryable = ServiceError.isRetryable(status: status, body: json)
             if let detail = (json?["error"] as? [String: Any])?["message"] as? String {
-                throw ServiceError("Request failed: \(detail)")
+                throw ServiceError("Request failed: \(detail)", retryable: retryable)
             }
-            throw ServiceError("Request failed (HTTP \(status))")
+            throw ServiceError("Request failed (HTTP \(status))", retryable: retryable)
         }
         return json ?? [:]
     }

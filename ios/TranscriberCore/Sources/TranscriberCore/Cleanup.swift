@@ -73,10 +73,11 @@ public enum Cleanup {
     }
 
     public static func run(text: String, language: Language, step: StepConfig, client: LLMClient,
-                           onUsage: UsageHandler? = nil) async throws -> String {
+                           onUsage: UsageHandler? = nil, retry: RetryPolicy = .standard) async throws -> String {
         guard !step.apiKey.isEmpty else { throw ServiceError("No \(step.provider.rawValue) API key configured") }
+        let req = request(text: text, language: language, step: step)
         do {
-            return try await client.send(request(text: text, language: language, step: step), onUsage: onUsage)
+            return try await retry.run { try await client.send(req, onUsage: onUsage) }
         } catch let e as ServiceError {
             throw e.replacingPrefix("Request failed", with: "Cleanup failed")
                 .replacingPrefix("Empty response", with: "Cleanup returned empty output")

@@ -101,7 +101,7 @@ struct LLMClientTests {
 
     @Test func httpErrorWithoutBody() async {
         let session = StubURLProtocol.session { _ in (500, Data()) }
-        await #expect(throws: ServiceError("Request failed (HTTP 500)")) { try await LLMClient(session: session).send(request(.anthropic)) }
+        await #expect(throws: ServiceError("Request failed (HTTP 500)", retryable: true)) { try await LLMClient(session: session).send(request(.anthropic)) }
     }
 
     @Test func emptyResponse() async {
