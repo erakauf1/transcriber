@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { transcribe, TranscriptionError, TRANSCRIBE_MODEL, buildTranscriptionPrompt } from '../src/transcribe.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -82,5 +82,67 @@ describe('learned-names glossary', () => {
     vi.stubGlobal('fetch', fetchMock);
     await transcribe(blob, 'k', { vocabulary: ['דני', 'רעננה', 'Jira'] });
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('transcribe retries transient failures', () => {
+  const errResponse = (status, body) => ({ ok: false, status, json: async () => body });
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  async function settle(promise) {
+    const caught = promise.catch((e) => e);
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(10_000);
+    return caught;
+  }
+
+  it('recovers from two 429s and returns the third transcript', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => (++calls <= 2
+      ? errResponse(429, { error: { message: 'rate limited', code: 'rate_limit_exceeded' } })
+      : okResponse({ text: 'recovered transcript' })));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(transcribe(new Blob(['x']), 'sk-test'))).toBe('recovered transcript');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('retries a network error', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      if (++calls === 1) throw new TypeError('Failed to fetch');
+      return okResponse({ text: 'ok after network blip' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(transcribe(new Blob(['x']), 'sk-test'))).toBe('ok after network blip');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a 401', async () => {
+    const fetchMock = vi.fn(async () => errResponse(401, { error: { code: 'invalid_api_key' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(transcribe(new Blob(['x']), 'sk-bad'))).toBeInstanceOf(TranscriptionError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry insufficient_quota, though it is also a 429', async () => {
+    const fetchMock = vi.fn(async () => errResponse(429, { error: { message: 'out of credit', code: 'insufficient_quota' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(transcribe(new Blob(['x']), 'sk-test'))).toBeInstanceOf(TranscriptionError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry an empty transcript', async () => {
+    const fetchMock = vi.fn(async () => okResponse({ text: '' }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(transcribe(new Blob(['x']), 'sk-test'))).toBeInstanceOf(TranscriptionError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up on a persistent 429 with a TranscriptionError', async () => {
+    const fetchMock = vi.fn(async () => errResponse(429, { error: { message: 'still limited', code: 'rate_limit_exceeded' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(transcribe(new Blob(['x']), 'sk-test'))).toBeInstanceOf(TranscriptionError);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

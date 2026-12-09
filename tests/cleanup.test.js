@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { buildSystemPrompt, cleanup, CleanupError } from '../src/cleanup.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -154,14 +154,18 @@ describe('cleanup', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('throws CleanupError on HTTP error', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500 })));
+  it('throws CleanupError on a terminal HTTP error, without retrying', async () => {
+    const fetchMock = vi.fn(async () => ({ ok: false, status: 400 }));
+    vi.stubGlobal('fetch', fetchMock);
     await expect(cleanup('x', 'he', anthropicOpts)).rejects.toBeInstanceOf(CleanupError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('throws CleanupError on empty completion', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => okResponse({ content: [] })));
+  it('throws CleanupError on empty completion, without retrying', async () => {
+    const fetchMock = vi.fn(async () => okResponse({ content: [] }));
+    vi.stubGlobal('fetch', fetchMock);
     await expect(cleanup('x', 'he', anthropicOpts)).rejects.toBeInstanceOf(CleanupError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('routes to OpenRouter when provider is openrouter', async () => {
@@ -215,5 +219,65 @@ describe('learned corrections section', () => {
     await cleanup('raw text', 'en', { provider: 'anthropic', model: 'claude-sonnet-5', apiKey: 'k', corrections: [R('Jon', 'John')] });
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body.system).toContain('"Jon" → "John"');
+  });
+});
+
+describe('cleanup retries transient failures', () => {
+  const opts = { provider: 'anthropic', model: 'claude-sonnet-5', apiKey: 'sk-ant-test' };
+  const errResponse = (status, body) => ({ ok: false, status, json: async () => body });
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  // Backoff waits use setTimeout; drain them so tests don't wait on the clock.
+  async function settle(promise) {
+    const caught = promise.catch((e) => e);
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(10_000);
+    return caught;
+  }
+
+  it('recovers from two 429s and returns the third reply', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => (++calls <= 2
+      ? errResponse(429, { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } })
+      : okResponse({ content: [{ type: 'text', text: 'recovered cleanup' }] })));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(cleanup('raw', 'en', opts))).toBe('recovered cleanup');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('retries Anthropic overload (529)', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => (++calls === 1
+      ? errResponse(529, { type: 'error', error: { type: 'overloaded_error', message: 'overloaded' } })
+      : okResponse({ content: [{ type: 'text', text: 'ok after overload' }] })));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(cleanup('raw', 'en', opts))).toBe('ok after overload');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry an authentication error', async () => {
+    const fetchMock = vi.fn(async () =>
+      errResponse(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(cleanup('raw', 'en', opts))).toBeInstanceOf(CleanupError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry OpenRouter out of credit (402)', async () => {
+    const fetchMock = vi.fn(async () => errResponse(402, { error: { message: 'Insufficient credits' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const out = await settle(cleanup('raw', 'en', { provider: 'openrouter', model: 'openrouter/auto', apiKey: 'k' }));
+    expect(out).toBeInstanceOf(CleanupError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // The raw-transcript fallback in app.js depends on this still being a CleanupError.
+  it('gives up on a persistent 429 with a CleanupError', async () => {
+    const fetchMock = vi.fn(async () =>
+      errResponse(429, { type: 'error', error: { type: 'rate_limit_error', message: 'still limited' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await settle(cleanup('raw', 'en', opts))).toBeInstanceOf(CleanupError);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

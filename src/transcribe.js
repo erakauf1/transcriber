@@ -1,4 +1,6 @@
 import { fold } from './hebrew.js';
+import { withRetry } from './retry.js';
+import { classifyOpenAIError, isNetworkError, readErrorBody } from './api-errors.js';
 import { normalizeRuleString, MAX_VOCAB_TERMS, MAX_VOCAB_CHARS } from './corrections.js';
 
 export const TRANSCRIBE_MODEL = 'gpt-4o-transcribe';
@@ -64,7 +66,15 @@ export async function transcribe(blob, apiKey, { vocabulary = [] } = {}) {
   return text;
 }
 
-async function requestTranscript(blob, apiKey, prompt) {
+// A rate limit or network blip is retried with backoff instead of failing the
+// recording; a bad key, out-of-quota 429 or empty transcript fails at once.
+function requestTranscript(blob, apiKey, prompt) {
+  return withRetry(() => attemptTranscript(blob, apiKey, prompt), {
+    isRetryable: (err) => err instanceof TranscriptionError && err.retryable === true,
+  });
+}
+
+async function attemptTranscript(blob, apiKey, prompt) {
   const form = new FormData();
   const ext = (blob.type || '').includes('mp4') ? 'm4a' : 'webm';
   form.append('file', blob, `note.${ext}`);
@@ -84,9 +94,17 @@ async function requestTranscript(blob, apiKey, prompt) {
       signal: AbortSignal.timeout(120000),
     });
   } catch (err) {
-    throw new TranscriptionError(`Network error: ${err.message}`);
+    const wrapped = new TranscriptionError(`Network error: ${err.message}`);
+    wrapped.retryable = isNetworkError(err);
+    throw wrapped;
   }
-  if (!res.ok) throw new TranscriptionError(`Transcription failed (HTTP ${res.status})`);
+  if (!res.ok) {
+    const body = await readErrorBody(res);
+    const err = new TranscriptionError(`Transcription failed (HTTP ${res.status})`);
+    err.status = res.status;
+    err.retryable = classifyOpenAIError(res.status, body);
+    throw err;
+  }
 
   const data = await res.json();
   const text = (data.text || '').trim();

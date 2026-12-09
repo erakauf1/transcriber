@@ -64,6 +64,8 @@ One runtime dependency, `@sapphi-red/web-noise-suppressor` (bundled) — Vite fo
 | `src/cleanup.js` | Transcript cleanup via the selected provider |
 | `src/refine.js` | One-tap refinement chips + apply, via the selected provider |
 | `src/llmClient.js` | Shared request helper used by `cleanup.js` and `refine.js` for all three providers (OpenAI, Anthropic, OpenRouter) |
+| `src/retry.js` | Exponential backoff + retry runner shared by transcription and cleanup |
+| `src/api-errors.js` | Classifies OpenAI/Anthropic/OpenRouter error responses as retryable vs terminal |
 | `src/language.js` | Hebrew/English detection by character count |
 | `src/settings.js` | API keys and per-step provider/model selection in localStorage |
 | `src/clipboard.js` | `navigator.clipboard.writeText` wrapper |

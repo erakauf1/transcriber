@@ -1,4 +1,5 @@
 import { callChatModel } from './llmClient.js';
+import { withRetry } from './retry.js';
 import { isLearnableRule, MAX_PROMPT_RULES } from './corrections.js';
 
 export class CleanupError extends Error {}
@@ -102,8 +103,10 @@ export function buildFewShotMessages(language) {
 export async function cleanup(text, language, { provider, model, apiKey, onUsage, corrections = [] }) {
   if (!apiKey) throw new CleanupError(`No ${provider} API key configured`);
 
+  // A rate limit or network blip is retried with backoff; only a terminal error or
+  // an exhausted retry budget reaches app.js's raw-transcript fallback.
   try {
-    return await callChatModel({
+    return await withRetry(() => callChatModel({
       provider,
       model,
       apiKey,
@@ -112,7 +115,7 @@ export async function cleanup(text, language, { provider, model, apiKey, onUsage
       maxTokens: 4096,
       timeoutMs: 120000,
       onUsage,
-    });
+    }), { isRetryable: (err) => err.retryable === true });
   } catch (err) {
     throw new CleanupError(err.message.replace(/^Request failed/, 'Cleanup failed').replace(/^Empty response/, 'Cleanup returned empty output'));
   }

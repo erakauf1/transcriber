@@ -1,4 +1,5 @@
 import { estimateCost } from './pricing.js';
+import { classifyAnthropicError, classifyOpenAIError, isNetworkError, readErrorBody } from './api-errors.js';
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
@@ -30,6 +31,23 @@ function reportUsage(onUsage, { provider, model, inputTokens = 0, outputTokens =
   });
 }
 
+// Errors carry `retryable` so callers that retry (cleanup) can tell a rate limit
+// or blip from a bad key or billing problem.
+function networkError(err) {
+  const e = new Error(`Network error: ${err.message}`);
+  e.retryable = isNetworkError(err);
+  return e;
+}
+
+async function httpError(res, classify) {
+  const body = await readErrorBody(res);
+  const detail = body?.error?.message;
+  const e = new Error(detail ? `Request failed: ${detail}` : `Request failed (HTTP ${res.status})`);
+  e.status = res.status;
+  e.retryable = classify(res.status, body);
+  return e;
+}
+
 async function callAnthropic({ model, apiKey, systemPrompt, messages, maxTokens, timeoutMs, onUsage }) {
   let res;
   try {
@@ -51,13 +69,9 @@ async function callAnthropic({ model, apiKey, systemPrompt, messages, maxTokens,
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    throw new Error(`Network error: ${err.message}`);
+    throw networkError(err);
   }
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    const detail = body?.error?.message;
-    throw new Error(detail ? `Request failed: ${detail}` : `Request failed (HTTP ${res.status})`);
-  }
+  if (!res.ok) throw await httpError(res, classifyAnthropicError);
   const data = await res.json();
   reportUsage(onUsage, {
     provider: 'anthropic', model,
@@ -100,13 +114,10 @@ async function callOpenAICompatible({
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    throw new Error(`Network error: ${err.message}`);
+    throw networkError(err);
   }
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    const detail = body?.error?.message;
-    throw new Error(detail ? `Request failed: ${detail}` : `Request failed (HTTP ${res.status})`);
-  }
+  // OpenRouter uses OpenAI's error shape; its out-of-credit status (402) is terminal.
+  if (!res.ok) throw await httpError(res, classifyOpenAIError);
   const data = await res.json();
   reportUsage(onUsage, {
     provider, model,
